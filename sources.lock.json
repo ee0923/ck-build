@@ -1,0 +1,14 @@
+{
+  "name": "Cockpit Tools",
+  "repository": "https://github.com/jlcodes99/cockpit-tools.git",
+  "ref": "v1.5.10",
+  "commit": "14896277a77729d807ddccbb8355c5c6aced1805",
+  "guards": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "src-tauri/Cargo.toml",
+    "src-tauri/Cargo.lock",
+    "package.json",
+    "package-lock.json"
+  ]
+}

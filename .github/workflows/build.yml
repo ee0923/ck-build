@@ -1,0 +1,166 @@
+name: Build Cockpit Tools
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Platforms to build
+        type: choice
+        options: [all, macos, macos-arm64]
+        default: all
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cockpit-tools-${{ github.ref }}-${{ inputs.target || 'all' }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.value }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: matrix
+        env:
+          BUILD_SELECTION: ${{ inputs.target || 'all' }}
+        run: |
+          matrix=$(jq -cer --arg target "$BUILD_SELECTION" \
+            '{include: map(select($target == "all" or .id == $target or (.id | startswith($target + "-"))))}
+             | select(.include | length > 0)' build-matrix.json)
+          printf 'value=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.id }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ startsWith(matrix.id, 'macos-') && 150 || 90 }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      BUILD_ID: ${{ matrix.id }}
+      RUST_TARGET: ${{ matrix.target }}
+      TAURI_BUNDLES: ${{ matrix.bundles }}
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+      - if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - if: runner.os == 'macOS'
+        name: Install the KV loader checksum utility
+        run: |
+          if ! command -v sha256sum >/dev/null; then
+            brew install coreutils
+            echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          fi
+      - name: Require matching customization policy
+        env:
+          CUSTOMIZE_SCRIPT: ${{ secrets.CUSTOMIZE_SCRIPT }}
+          CUSTOMIZE_BOOTSTRAP_SHA256: ${{ vars.CUSTOMIZE_BOOTSTRAP_SHA256 }}
+        run: bash scripts/apply-patch.sh --check-secret
+      - run: python scripts/checkout-source.py
+      - name: Apply and verify customization
+        env:
+          CUSTOMIZE_SCRIPT: ${{ secrets.CUSTOMIZE_SCRIPT }}
+          CUSTOMIZE_BOOTSTRAP_SHA256: ${{ vars.CUSTOMIZE_BOOTSTRAP_SHA256 }}
+        run: bash scripts/apply-patch.sh
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf pkg-config libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev libnm-dev xdg-utils
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          workspaces: source
+          key: ${{ matrix.id }}
+      - name: Install locked frontend dependencies
+        working-directory: source
+        run: npm ci --prefer-offline --no-audit --no-fund
+      - name: Verify and build desktop installers
+        working-directory: source
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          LINUXDEPLOY_EXCLUDED_LIBRARIES: libwayland-*
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            # The desktop crate exhausted the hosted runner's 90-minute budget
+            # during release code generation with the default profile.
+            export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=128
+            export CARGO_PROFILE_RELEASE_LTO=off
+            export APPLE_SIGNING_IDENTITY=-
+          fi
+          node scripts/tauri.cjs build --ci --target "$RUST_TARGET" --bundles "$TAURI_BUNDLES" -- --locked
+      - name: Build and smoke-test the standalone Linux CLI
+        if: runner.os == 'Linux'
+        working-directory: source
+        run: |
+          cargo build --locked --release --package cockpit-cli --target "$RUST_TARGET"
+          cli="target/$RUST_TARGET/release"
+          version="$(node -p 'require("./package.json").version')"
+          test "$("$cli/cockpit-cli" --version)" = "cockpit-cli $version"
+          mkdir -p ../packages
+          tar -czf "../packages/cockpit-cli_${version}_${BUILD_ID}.tar.gz" -C "$cli" cockpit-cli
+      - name: Verify the built source and locked dependencies
+        env:
+          CUSTOMIZE_SCRIPT: ${{ secrets.CUSTOMIZE_SCRIPT }}
+          CUSTOMIZE_BOOTSTRAP_SHA256: ${{ vars.CUSTOMIZE_BOOTSTRAP_SHA256 }}
+        run: bash scripts/apply-patch.sh --verify
+      - name: Stage installer files and provenance
+        run: python scripts/stage.py "$BUILD_ID" "$RUST_TARGET" "$TAURI_BUNDLES"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cockpit-tools-${{ matrix.id }}
+          path: packages/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: cockpit-tools-*
+          path: packages
+          merge-multiple: true
+      - name: Publish tagged installer set
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd packages
+          sha256sum -- * > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file ../NOTICE.md -- *
